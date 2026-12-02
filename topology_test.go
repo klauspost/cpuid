@@ -169,11 +169,25 @@ func TestTopologyDumps(t *testing.T) {
 	defer zr.Close()
 	defer Detect()
 
+	// Hybrid dumps whose cores mix sharing shifts or L3 membership.
+	hybridWant := map[string]struct {
+		groups, l1d, l1i int
+	}{
+		"GenuineIntel00806A1_Lakefield_CPUID.txt":     {1, 176 << 10, 160 << 10},
+		"GenuineIntel00A06A4_MeteorLake_07_CPUID.txt": {2, 512 << 10, 896 << 10},
+		"GenuineIntel00A06A4_MeteorLake_08_CPUID.txt": {2, 608 << 10, 1024 << 10},
+		"GenuineIntel00A06A4_MeteorLake_10_CPUID.txt": {2, 608 << 10, 1024 << 10},
+		"GenuineIntel00B06D1_LunarLake_04_CPUID.txt":  {2, 320 << 10, 512 << 10},
+		"GenuineIntel00C0662_ArrowLake_07_CPUID.txt":  {1, 544 << 10, 896 << 10},
+		"GenuineIntel00C0662_ArrowLake_08_CPUID.txt":  {1, 768 << 10, 1280 << 10},
+	}
+
 	for _, f := range zr.File {
 		if !strings.HasSuffix(f.Name, ".txt") {
 			continue
 		}
-		t.Run(filepath.Base(f.Name), func(t *testing.T) {
+		name := filepath.Base(f.Name)
+		t.Run(name, func(t *testing.T) {
 			rc, err := f.Open()
 			if err != nil {
 				t.Fatal(err)
@@ -199,6 +213,34 @@ func TestTopologyDumps(t *testing.T) {
 
 			if !uniqueAPICs(recs) {
 				t.Skip("dump repeats APIC ids (captured without per-CPU affinity)")
+			}
+
+			if tc, ok := hybridWant[name]; ok {
+				p := &sys.Packages[0]
+				if got := len(p.Groups); got != tc.groups {
+					t.Errorf("groups=%d, want %d\n%s", got, tc.groups, sys)
+				} else if tc.groups == 2 && (p.Groups[0].TotalCache(3, topology.Unified) == 0 ||
+					p.Groups[1].TotalCache(3, topology.Unified) != 0) {
+					t.Errorf("unexpected L3 group placement:\n%s", sys)
+				}
+				if got := sys.TotalCache(1, topology.Data); got != tc.l1d {
+					t.Errorf("TotalCache(1, Data)=%d, want %d", got, tc.l1d)
+				}
+				if got := sys.TotalCache(1, topology.Instruction); got != tc.l1i {
+					t.Errorf("TotalCache(1, Instruction)=%d, want %d", got, tc.l1i)
+				}
+				for _, c := range p.Caches {
+					if c.Level == 1 {
+						t.Errorf("unexpected package-level L1 cache: %+v", c)
+					}
+				}
+				for _, g := range p.Groups {
+					for _, c := range g.Caches {
+						if c.Level == 1 {
+							t.Errorf("unexpected group-level L1 cache: %+v", c)
+						}
+					}
+				}
 			}
 
 			// Compare against ground-truth headers when present on every block.
@@ -277,5 +319,36 @@ func checkCacheOnce(t *testing.T, sys *topology.System) {
 		if got := sys.TotalCache(k.level, k.typ); got != size {
 			t.Errorf("TotalCache(%d,%v)=%d, want %d", k.level, k.typ, got, size)
 		}
+	}
+}
+
+// TestTopologyMixedShifts verifies that APIC domain keys do not collide when
+// cores mix sharing shifts or L3 membership.
+func TestTopologyMixedShifts(t *testing.T) {
+	// APIC 8 (smtShift=0) and APIC 16/17 (smtShift=1) both right-shift to 8,
+	// and APIC 64 (no L3, pkgShift=7) shares base/shift=0/7 with L3 cores.
+	l1e := cpuCache{c: topology.Cache{Level: 1, Type: topology.Data, Size: 32 << 10}, numShare: 1}
+	l1p := cpuCache{c: topology.Cache{Level: 1, Type: topology.Data, Size: 48 << 10}, numShare: 2}
+	l3 := cpuCache{c: topology.Cache{Level: 3, Type: topology.Unified, Size: 8 << 20}, numShare: 128}
+	sys := assembleTopology([]logicalCPU{
+		{apicID: 8, vendor: Intel, smtShift: 0, pkgShift: 7, l3Shift: 7, coreType: topology.Efficiency, caches: []cpuCache{l1e, l3}},
+		{apicID: 16, vendor: Intel, smtShift: 1, pkgShift: 7, l3Shift: 7, coreType: topology.Performance, caches: []cpuCache{l1p, l3}},
+		{apicID: 17, vendor: Intel, smtShift: 1, pkgShift: 7, l3Shift: 7, coreType: topology.Performance, caches: []cpuCache{l1p, l3}},
+		{apicID: 64, vendor: Intel, smtShift: 0, pkgShift: 7, l3Shift: 0, coreType: topology.Efficiency, caches: []cpuCache{l1e}},
+	})
+	if got := sys.NumCores(); got != 3 {
+		t.Fatalf("NumCores()=%d, want 3\n%s", got, sys)
+	}
+	if got := len(sys.Packages[0].Groups); got != 2 {
+		t.Fatalf("groups=%d, want 2\n%s", got, sys)
+	}
+	if got := sys.TotalCache(1, topology.Data); got != 112<<10 {
+		t.Errorf("TotalCache(1, Data)=%d, want %d", got, 112<<10)
+	}
+	if got := sys.Packages[0].Groups[0].TotalCache(3, topology.Unified); got != 8<<20 {
+		t.Errorf("group 0 L3=%d, want %d", got, 8<<20)
+	}
+	if got := sys.Packages[0].Groups[1].TotalCache(3, topology.Unified); got != 0 {
+		t.Errorf("group 1 L3=%d, want 0", got)
 	}
 }

@@ -18,9 +18,9 @@ import (
 type logicalCPU struct {
 	apicID   uint32            // (x2)APIC id
 	vendor   Vendor            //
-	smtShift uint8             // apicID>>smtShift == core id
-	pkgShift uint8             // apicID>>pkgShift == package id
-	l3Shift  uint8             // apicID>>l3Shift  == L3 (group) id; 0 if no L3
+	smtShift uint8             // core domain bit width (masked via apicBase)
+	pkgShift uint8             // package domain bit width (masked via apicBase)
+	l3Shift  uint8             // L3 (group) domain bit width; 0 if no L3
 	nodeID   int               // AMD node id (leaf 0x8000001E ECX)
 	coreType topology.CoreType //
 	model    string            //
@@ -200,6 +200,41 @@ func parseCoreType(vendor Vendor, mfi uint32) (topology.CoreType, string) {
 	return topology.Unknown, ""
 }
 
+type (
+	groupKey struct {
+		base  uint32
+		shift uint8
+		hasL3 bool
+	}
+	coreKey struct {
+		base  uint32
+		shift uint8
+	}
+)
+
+func (lc logicalCPU) pkgKey() uint32 {
+	return apicBase(lc.apicID, lc.pkgShift)
+}
+
+func (lc logicalCPU) groupKey() groupKey {
+	s := lc.l3Shift
+	hasL3 := s != 0
+	if !hasL3 {
+		s = lc.pkgShift // no L3: one group spans the package
+	}
+	if s < lc.smtShift {
+		s = lc.smtShift
+	}
+	if s == 0 {
+		s = 32
+	}
+	return groupKey{base: apicBase(lc.apicID, s), shift: s, hasL3: hasL3}
+}
+
+func (lc logicalCPU) coreKey() coreKey {
+	return coreKey{base: apicBase(lc.apicID, lc.smtShift), shift: lc.smtShift}
+}
+
 // assembleTopology builds the exact tree from one record per logical CPU.
 // Package/group/core membership is derived by masking the x2APIC id, and each
 // cache instance is attached to the deepest node that contains every logical
@@ -211,36 +246,24 @@ func assembleTopology(cpus []logicalCPU) *topology.System {
 	}
 	sys.Vendor = cpus[0].vendor.String()
 
-	groupShiftOf := func(lc logicalCPU) uint8 {
-		s := lc.l3Shift
-		if s == 0 {
-			s = lc.pkgShift // no L3: one group spans the package
-		}
-		if s < lc.smtShift {
-			s = lc.smtShift
-		}
-		if s == 0 {
-			s = 32
-		}
-		return s
-	}
-
 	type coreData struct {
 		typ     topology.CoreType
 		model   string
 		threads []topology.Thread
 	}
-	cores := map[uint32]*coreData{}
-	groupOf := map[uint32]uint32{} // coreKey -> groupKey
-	pkgOf := map[uint32]uint32{}   // groupKey -> pkgKey
-	nodeOf := map[uint32]int{}     // groupKey -> NUMA node
+	cores := map[coreKey]*coreData{}
+	groupOf := map[coreKey]groupKey{} // coreKey -> groupKey
+	pkgOf := map[groupKey]uint32{}    // groupKey -> pkgKey
+	nodeOf := map[groupKey]int{}      // groupKey -> NUMA node
 	pkgSet := map[uint32]bool{}
-	var pkgKeys, groupKeys, coreKeys []uint32
+	var pkgKeys []uint32
+	var groupKeys []groupKey
+	var coreKeys []coreKey
 
 	for i, lc := range cpus {
-		pk := lc.apicID >> lc.pkgShift
-		gk := lc.apicID >> groupShiftOf(lc)
-		ck := lc.apicID >> lc.smtShift
+		pk := lc.pkgKey()
+		gk := lc.groupKey()
+		ck := lc.coreKey()
 		cd := cores[ck]
 		if cd == nil {
 			cd = &coreData{typ: lc.coreType, model: lc.model}
@@ -260,11 +283,21 @@ func assembleTopology(cpus []logicalCPU) *topology.System {
 		cd.threads = append(cd.threads, topology.Thread{APICID: lc.apicID, ID: i})
 	}
 
-	coreCaches, groupCaches, pkgCaches := attachCaches(cpus, groupShiftOf)
+	coreCaches, groupCaches, pkgCaches := attachCaches(cpus)
 
 	slices.Sort(pkgKeys)
-	slices.Sort(groupKeys)
-	slices.Sort(coreKeys)
+	slices.SortFunc(groupKeys, func(a, b groupKey) int {
+		if a.hasL3 != b.hasL3 {
+			if a.hasL3 {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.base, b.base), cmp.Compare(a.shift, b.shift))
+	})
+	slices.SortFunc(coreKeys, func(a, b coreKey) int {
+		return cmp.Or(cmp.Compare(a.base, b.base), cmp.Compare(a.shift, b.shift))
+	})
 
 	coreID, groupID := 0, 0
 	for pi, pk := range pkgKeys {
@@ -299,36 +332,38 @@ func assembleTopology(cpus []logicalCPU) *topology.System {
 
 // attachCaches groups every reported cache into instances by sharing domain
 // and returns them keyed by the core/group/package they belong to.
-func attachCaches(cpus []logicalCPU, groupShiftOf func(logicalCPU) uint8) (core, group, pkg map[uint32][]topology.Cache) {
+func attachCaches(cpus []logicalCPU) (core map[coreKey][]topology.Cache, group map[groupKey][]topology.Cache, pkg map[uint32][]topology.Cache) {
 	type cacheKey struct {
 		level int
 		typ   topology.CacheType
-		dom   uint32
+		base  uint32
+		shift uint8
 	}
 	type cacheAgg struct {
 		c      topology.Cache
-		cores  map[uint32]bool
-		groups map[uint32]bool
+		cores  map[coreKey]bool
+		groups map[groupKey]bool
 		pkgs   map[uint32]bool
 		shared int
 	}
 	insts := map[cacheKey]*cacheAgg{}
 	for _, lc := range cpus {
-		pk := lc.apicID >> lc.pkgShift
-		gk := lc.apicID >> groupShiftOf(lc)
-		ck := lc.apicID >> lc.smtShift
+		pk := lc.pkgKey()
+		gk := lc.groupKey()
+		ck := lc.coreKey()
 		for _, cc := range lc.caches {
-			key := cacheKey{cc.c.Level, cc.c.Type, lc.apicID >> ceilLog2(cc.numShare)}
+			shift := ceilLog2(cc.numShare)
+			key := cacheKey{cc.c.Level, cc.c.Type, apicBase(lc.apicID, shift), shift}
 			a := insts[key]
 			if a == nil {
-				a = &cacheAgg{c: cc.c, cores: map[uint32]bool{}, groups: map[uint32]bool{}, pkgs: map[uint32]bool{}}
+				a = &cacheAgg{c: cc.c, cores: map[coreKey]bool{}, groups: map[groupKey]bool{}, pkgs: map[uint32]bool{}}
 				insts[key] = a
 			}
 			a.cores[ck], a.groups[gk], a.pkgs[pk] = true, true, true
 			a.shared++
 		}
 	}
-	core, group, pkg = map[uint32][]topology.Cache{}, map[uint32][]topology.Cache{}, map[uint32][]topology.Cache{}
+	core, group, pkg = map[coreKey][]topology.Cache{}, map[groupKey][]topology.Cache{}, map[uint32][]topology.Cache{}
 	for _, a := range insts {
 		c := a.c
 		c.SharedThreads = a.shared
@@ -464,11 +499,17 @@ func sortCaches(cs []topology.Cache) []topology.Cache {
 	return cs
 }
 
-func onlyKey(m map[uint32]bool) uint32 {
+func onlyKey[K comparable](m map[K]bool) K {
 	for k := range m {
 		return k
 	}
-	return 0
+	var zero K
+	return zero
+}
+
+// apicBase clears the lower shift bits of apic, returning the domain's base id.
+func apicBase(apic uint32, shift uint8) uint32 {
+	return apic >> shift << shift
 }
 
 // ceilLog2 returns the smallest s such that 1<<s >= n.
