@@ -55,6 +55,9 @@ jobs:
     - name: fix
       run: diff <(go fix -diff ./...) <(printf "")
     
+    - name: Vet 386
+      run: GOOS=linux GOARCH=386 go vet ./...
+
     - name: Test 386
       run: GOOS=linux GOARCH=386 go test -short ./...
 
