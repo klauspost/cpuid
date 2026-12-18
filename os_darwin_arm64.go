@@ -80,6 +80,10 @@ func tryToFillCPUInfoFomSysctl(c *CPUInfo) {
 
 	if len(c.BrandName) != 0 {
 		c.VendorString = strings.Fields(c.BrandName)[0]
+		// Reading MIDR_EL1 is not allowed on darwin, so the brand string is used to detect Apple Silicon.
+		if c.VendorString == "Apple" {
+			c.VendorID = Apple
+		}
 	}
 
 	c.PhysicalCores = sysctlGetInt(runtime.NumCPU(), "hw.physicalcpu")
